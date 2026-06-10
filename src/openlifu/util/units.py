@@ -6,7 +6,7 @@ from functools import lru_cache
 import numpy as np
 from pint import UnitRegistry
 from pint.errors import DimensionalityError, UndefinedUnitError
-from xarray import Dataset
+from xarray import DataArray, Dataset
 
 ureg = UnitRegistry()
 Q_ = ureg.Quantity
@@ -233,12 +233,12 @@ def rescale_data_arr(data_arr: Dataset, units: str) -> Dataset:
     return rescaled
 
 
-def rescale_coords(data_arr: Dataset, units: str) -> Dataset:
+def rescale_coords(data_arr: Dataset | DataArray, units: str) -> Dataset:
     """
-    Rescales the Dataset coordinates to the specified units.
+    Rescales the Dataset or DataArray coordinates to the specified units.
 
     Args:
-        data_arr : xarray.Dataset
+        data_arr : xarray.Dataset or xarray.DataArray
         units: str
 
     Returns:
