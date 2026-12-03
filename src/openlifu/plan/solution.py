@@ -436,7 +436,7 @@ class Solution:
         scaled_simulation_result['p_max'].data *= scaling_factor
         scaled_simulation_result['intensity'].data *= scaling_factor**2
         return scaled_simulation_result
-    
+
     def aggregate_simulation_result(self) -> xa.Dataset:
         if self.simulation_result is None or len(self.simulation_result) == 0:
             raise ValueError("No simulation result found in the Solution. Call `simulate()` first.")
