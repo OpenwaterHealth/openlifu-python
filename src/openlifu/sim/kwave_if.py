@@ -64,11 +64,27 @@ def get_medium(params: xa.Dataset, ref_values_only: bool = False):
                         alpha_mode='no_dispersion')
     return medium
 
-def get_sensor(kgrid, record=['p_max','p_min']):
+def get_sensor(kgrid, record=['p_max','p_min'], record_start_index: int = 1):
     from kwave.ksensor import kSensor
     sensor_mask = np.ones([kgrid.Nx, kgrid.Ny, kgrid.Nz])
     sensor = kSensor(sensor_mask, record=record)
+    sensor.record_start_index = record_start_index
     return sensor
+
+
+def get_settling_time(arr: Transducer, params: xa.Dataset, delays: np.ndarray) -> float:
+    """Time (s) after which every element's wavefront has reached every grid point.
+
+    Latest element start plus the longest path from an element corner to a grid corner at the
+    slowest sound speed. After this time a continuous drive has reached its steady state in a
+    homogeneous medium.
+    """
+    scl = getunitconversion(params['x'].attrs['units'], 'm')
+    bounds = [(float(params[dim].min()) * scl, float(params[dim].max()) * scl) for dim in params.coords.dims]
+    grid_corners = np.array(np.meshgrid(*bounds, indexing='ij')).reshape(3, -1).T
+    element_corners = np.concatenate([c.T for c in arr.get_corners(units="m")])
+    longest_path = np.max(np.linalg.norm(element_corners[:, None, :] - grid_corners[None, :, :], axis=-1))
+    return float(np.max(delays)) + longest_path / float(np.min(params['sound_speed'].data))
 
 def get_source(kgrid, karray, source_sig):
     from kwave.ksource import kSource
@@ -96,6 +112,7 @@ def run_simulation(arr: Transducer,
                    return_kwave_outputs: bool = False,
                    return_kwave_inputs: bool = False,
                    sensor_record: List[str] = ['p_max', 'p_min'],
+                   steady_periods: int = 5,
                    _source = None,
                    _sensor = None
 ):
@@ -122,7 +139,23 @@ def run_simulation(arr: Transducer,
         return_kwave_outputs: Whether to return the raw outputs from k-wave in addition to the processed xarray Dataset. Default is False.
         return_kwave_inputs: Whether to return the inputs to k-wave (kgrid, source, sensor, medium) in addition to the processed xarray Dataset. Default is False.
         sensor_record: List of strings specifying which k-wave sensor outputs to record. Can include '
-        p_max', 'p_min', and 'p'. Default is ['p_max', 'p_min'].
+        p_max', 'p_min', and 'p'. Default is ['p_max', 'p_min']. 'p_rms' is always recorded.
+        steady_periods: Number of whole periods recorded when the drive reaches steady state. Default is 5.
+
+    Timing (when dt or t_end is 0):
+        The time step is reduced from the CFL value so that a period is a whole number of steps. If
+        the pulse (cycles/freq) lasts longer than the settling time (see `get_settling_time`) plus
+        `steady_periods` periods, the run ends `steady_periods` periods after settling and only that
+        window is recorded: p_max, p_min and intensity are the steady-state values of the long
+        pulse, without the switch-on transient. In that case p_max and p_min are sqrt(2) * p_rms,
+        exact for the linear medium and not limited by the time sampling. Otherwise the whole pulse is simulated and
+        recorded, and the run lasts the pulse duration plus the settling time. When both dt and
+        t_end are given, they are used as is and the whole run is recorded.
+
+    Intensity:
+        Pulse-average intensity p_rms**2 * T_record / (Z * min(T_pulse, T_record)), with p_rms
+        over the recorded window: p_rms**2 / Z in steady state, the pulse intensity integral
+        divided by the pulse duration for a short pulse.
 
     Additional Args:
         _source: Optional kSource object to use for the simulation. If None, a source will be created based on the transducer array and input signal.
@@ -138,10 +171,23 @@ def run_simulation(arr: Transducer,
     from kwave.options.simulation_options import SimulationOptions
     delays = delays if delays is not None else np.zeros(arr.numelements())
     apod = apod if apod is not None else np.ones(arr.numelements())
+    record_start = 0
+    if dt == 0 or t_end == 0:
+        period = 1 / freq
+        dt = dt if dt != 0 else get_kgrid(params.coords, cfl=cfl).dt
+        dt = period / np.ceil(period / dt - 1e-9)
+        settle = get_settling_time(arr, params, delays)
+        n_settle = int(np.ceil(settle / dt))
+        n_window = steady_periods * int(round(period / dt))
+        if cycles / freq >= (n_settle + n_window) * dt:
+            record_start = n_settle
+            t_end = (n_settle + n_window) * dt
+        else:
+            t_end = (n_settle + int(np.ceil(cycles / freq / dt))) * dt
     kgrid = get_kgrid(params.coords, dt=dt, t_end=t_end, cfl=cfl)
-    t = np.arange(0, np.min([cycles / freq, (kgrid.Nt-np.ceil(max(delays)/kgrid.dt))*kgrid.dt]), kgrid.dt)
-    if cycles/freq > t[-1]:
-        cycles = np.ceil(t[-1]*freq)
+    cycles = min(cycles, np.ceil((kgrid.Nt * kgrid.dt - np.min(delays)) * freq))
+    t_record = (kgrid.Nt - record_start) * kgrid.dt
+    t_pulse = min(cycles / freq, t_record)
     units = [params[dim].attrs['units'] for dim in params.dims]
     if not all(unit == units[0] for unit in units):
         raise ValueError("All dimensions must have the same units")
@@ -149,34 +195,19 @@ def run_simulation(arr: Transducer,
     array_offset =[-float(coord.mean())*scl for coord in params.coords.values()]
 
     medium = get_medium(params, ref_values_only=ref_values_only)
+    if 'p_min' not in sensor_record:
+        raise ValueError("p_min must be included in sensor_record")
+    sensor_record = list(sensor_record) + (['p_rms'] if 'p_rms' not in sensor_record else [])
     if _sensor is not None:
         sensor = _sensor
     else:
-        sensor = get_sensor(kgrid, sensor_record)
-    if 'p_min' not in sensor_record:
-        raise ValueError("p_min must be included in sensor_record")
+        sensor = get_sensor(kgrid, sensor_record, record_start_index=record_start + 1)
     if _source is not None:
         source = _source
     else:
         source_mat = arr.calc_output(amplitude=amplitude, cycles=cycles, frequency=freq, dt=kgrid.dt, delays=delays, apod=apod)
         source_mat = source_mat[:, :kgrid.Nt]
-    if arr.crosstalk_frac != 0:
-        # Simulate crosstalk by accumulating fraction of the source signal from each element into
-        # its neighbors within a certain distance. This is a simple model of crosstalk and may
-        # not capture all the complexities of real crosstalk, but it can be useful for testing
-        # and simulation purposes.
-        crosstalk_mat = source_mat.copy()
-        positions = arr.get_positions(units="m")
-        for src_idx in range(arr.numelements()):
-            for dst_idx in range(arr.numelements()):
-                if src_idx == dst_idx:
-                    continue
-                src_pos = np.array(positions[src_idx])
-                dst_pos = np.array(positions[dst_idx])
-                dist = np.linalg.norm(src_pos - dst_pos)
-                if dist <= arr.crosstalk_dist:
-                    crosstalk_mat[dst_idx,:] += arr.crosstalk_frac*source_mat[src_idx,:]
-        source_mat = crosstalk_mat
+        source_mat = arr.apply_crosstalk(source_mat)
     karray = get_karray(arr,
                         translation=array_offset,
                         bli_tolerance=bli_tolerance,
@@ -196,26 +227,33 @@ def run_simulation(arr: Transducer,
     logging.info('Simulation Complete')
     sz = list(params.coords.sizes.values())
     ds_dict = {}
+    steady = record_start > 0
+    # The medium is linear, so a settled field is a pure sinusoid with peak sqrt(2) * p_rms. The
+    # sampled extremes would read low by up to 1 - cos(pi / steps per period) (3 % at 13 steps).
+    steady_peak = np.sqrt(2) * output['p_rms'].reshape(sz, order='F') if steady else None
     for record in sensor.record:
         if record == 'p_max':
-            ds_dict['p_max'] = xa.DataArray(output['p_max'].reshape(sz, order='F'),
+            ds_dict['p_max'] = xa.DataArray(steady_peak if steady else output['p_max'].reshape(sz, order='F'),
                                 coords=params.coords,
                                 name='p_max',
                                 attrs={'units':'Pa', 'long_name':'PPP'})
         elif record == 'p_min':
-            ds_dict['p_min'] = xa.DataArray(-1*output['p_min'].reshape(sz, order='F'),
+            ds_dict['p_min'] = xa.DataArray(steady_peak if steady else -1*output['p_min'].reshape(sz, order='F'),
                             coords=params.coords,
                             name='p_min',
                             attrs={'units':'Pa', 'long_name':'PNP'})
+        elif record == 'p_rms':
             Z = params['density'].data*params['sound_speed'].data
-            ds_dict['intensity'] = xa.DataArray(1e-4*output['p_min'].reshape(sz, order='F')**2/(2*Z),
+            p_rms = output['p_rms'].reshape(sz, order='F')
+            ds_dict['intensity'] = xa.DataArray(1e-4 * p_rms**2 * (t_record / t_pulse) / Z,
                          coords=params.coords,
                          name='I',
-                         attrs={'units':'W/cm^2', 'long_name':'Intensity'})
+                         attrs={'units':'W/cm^2', 'long_name':'Pulse-average intensity'})
         elif record == 'p':
             pcoords = params.coords.copy()
-            pcoords['t'] = np.arange(0, output['Nt']*kgrid.dt, kgrid.dt)
-            ds_dict['p'] = xa.DataArray(output['p'].reshape([output['Nt'], *sz], order='F'),
+            n_recorded = kgrid.Nt - record_start
+            pcoords['t'] = (record_start + np.arange(n_recorded)) * kgrid.dt
+            ds_dict['p'] = xa.DataArray(output['p'].reshape([n_recorded, *sz], order='F'),
                          coords=[pcoords[dim] for dim in ['t','x','y','z']],
                          attrs={'units':'Pa', 'long_name':'Pressure'})
 
@@ -224,7 +262,8 @@ def run_simulation(arr: Transducer,
         Path(filename).unlink(missing_ok=True)
 
 
-    ds = xa.Dataset(ds_dict)
+    ds = xa.Dataset(ds_dict, attrs={'record_start_s': record_start * kgrid.dt, 'record_duration_s': t_record,
+                                    'steady_state': int(steady)})
     if return_kwave_outputs and return_kwave_inputs:
         return ds, output, inputs
     elif return_kwave_outputs:

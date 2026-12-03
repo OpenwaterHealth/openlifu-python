@@ -14,6 +14,7 @@ from openlifu.bf import Pulse, Sequence
 from openlifu.bf.focal_patterns import SinglePoint
 from openlifu.geo.point import Point
 from openlifu.plan import Solution, SolutionAnalysis
+from openlifu.plan.solution_analysis import SolutionAnalysisOptions
 from openlifu.xdc import Transducer
 from openlifu.xdc.element import Element
 
@@ -402,3 +403,24 @@ def test_solution_simulate_gpu_handling(
         assert not(kwargs['gpu'])
     else:
         assert kwargs['gpu'] == gpu_is_available
+
+
+def test_solution_analyze_power_is_radiated_power_of_the_drive(example_solution: Solution):
+    """power_W is the radiated power of the actual drive (crosstalk included), times the duty cycle."""
+    solution = example_solution
+    solution.transducer.crosstalk_frac, solution.transducer.crosstalk_dist = 0.12, 13.0
+    options = SolutionAnalysisOptions(standoff_density=1000.0, standoff_sound_speed=1480.0)
+    analysis = solution.analyze(options=options)
+    expected_W = solution.transducer.calc_radiated_power(
+        solution.pulse.frequency, delays=solution.delays[0], apod=solution.apodizations[0],
+        amplitude=solution.pulse.amplitude * solution.voltage, density=1000.0, sound_speed=1480.0,
+    ) * solution.get_sequence_dutycycle()
+    assert analysis.power_W == pytest.approx(expected_W)
+    without_crosstalk_W = solution.transducer.calc_radiated_power(
+        solution.pulse.frequency, delays=solution.delays[0], apod=solution.apodizations[0],
+        amplitude=solution.pulse.amplitude * solution.voltage, density=1000.0, sound_speed=1480.0,
+        include_crosstalk=False,
+    ) * solution.get_sequence_dutycycle()
+    assert analysis.power_W != pytest.approx(without_crosstalk_W)
+    assert analysis.p0_MPa[0] == pytest.approx(1e-6 * np.max(solution.transducer.get_element_amplitudes(
+        solution.pulse.frequency, apod=solution.apodizations[0], amplitude=solution.pulse.amplitude * solution.voltage)))

@@ -239,6 +239,28 @@ FOCAL_GAIN_LUT = xa.DataArray.from_dict(
     0.5]}},
  'name': 'focal_gain'})
 
+# Steady-state pressure at (0, 0, 50) mm per unit source pressure, for the 400 kHz module
+# focused at (0, 0, 50) mm: the steady-state counterpart of FOCAL_GAIN_LUT, made by
+# notebooks/generate_steady_focal_gain_lut.py with the same protocol. FOCAL_GAIN_LUT came from
+# the earlier engine, which took the switch-on transient peak, so sensitivities back-calculated
+# through it are scaled by FOCAL_GAIN_LUT / STEADY_FOCAL_GAIN_LUT
+# (see Transducer.sensitivity_reference). Defined for the 375-410 kHz band only.
+STEADY_FOCAL_GAIN_LUT = xa.DataArray(
+    [
+        [5.49517, 5.74015, 5.98530, 6.08340, 6.23058, 6.47599, 6.72150, 6.96712, 7.21282, 7.45860, 7.70445, 7.95036],
+        [5.53679, 5.77128, 6.00593, 6.09984, 6.24073, 6.47566, 6.71071, 6.94586, 7.18110, 7.41643, 7.65183, 7.88731],
+        [5.57710, 5.80094, 6.02496, 6.11461, 6.24912, 6.47343, 6.69785, 6.92238, 7.14702, 7.37174, 7.59655, 7.82143],
+        [5.61619, 5.82927, 6.04254, 6.12788, 6.25595, 6.46952, 6.68321, 6.89702, 7.11093, 7.32494, 7.53904, 7.75322],
+        [5.65470, 5.85708, 6.05964, 6.14071, 6.26237, 6.46524, 6.66825, 6.87139, 7.07463, 7.27798, 7.48143, 7.68496],
+        [5.69213, 5.88374, 6.07553, 6.15230, 6.26750, 6.45962, 6.65188, 6.84427, 7.03678, 7.22940, 7.42212, 7.61493],
+        [5.72798, 5.90867, 6.08956, 6.16196, 6.27062, 6.45184, 6.63321, 6.81472, 6.99635, 7.17810, 7.35995, 7.54191],
+        [5.76304, 5.93288, 6.10292, 6.17099, 6.27315, 6.44355, 6.61410, 6.78479, 6.95562, 7.12657, 7.29764, 7.46881],
+    ],
+    dims=("f0", "crosstalk"),
+    coords={"f0": FOCAL_GAIN_LUT.f0.sel(f0=slice(375000, 410000)).to_numpy(), "crosstalk": FOCAL_GAIN_LUT.crosstalk.to_numpy()},
+    name="steady_focal_gain",
+)
+
 def load_transducer_from_file(transducer_filepath : PathLike, convert_array:bool = True) -> Transducer|TransducerArray:
     """Load a Transducer or TransducerArray from file, depending on the "type" field in the file.
     Note: the transducer object includes the relative path to the affiliated transducer model data. `get_transducer_absolute_filepaths`, should
@@ -301,6 +323,10 @@ def report_to_matrix_dict(report_df: pd.DataFrame, focal_gain_lut=FOCAL_GAIN_LUT
     freq_df['focal_gain'] = freq_df['Frequency'].apply(lambda f: focal_gain_lut.interp(f0=f*1e3, crosstalk=matrix_dict['crosstalk_frac']).item())
     freq_df['Sensitivity'] = freq_df['PNP'].astype(float)*1e6/freq_df['focal_gain']/voltage
     matrix_dict['sensitivity'] = [(f*1e3, sens) for f, sens in zip(freq_df["Frequency"], freq_df['Sensitivity'])]
+    # Only the stored table's 400 kHz band has a steady-state counterpart to correct the
+    # legacy gains with (see STEADY_FOCAL_GAIN_LUT); otherwise the sensitivity stays source pressure.
+    if focal_gain_lut is FOCAL_GAIN_LUT and freq_df['Frequency'].between(float(STEADY_FOCAL_GAIN_LUT.f0.min()) / 1e3, float(STEADY_FOCAL_GAIN_LUT.f0.max()) / 1e3).all():
+        matrix_dict['sensitivity_reference'] = 'focal_gain_lut'
     matrix_dict['id'] = matrix_dict['id'].format(sn=sn.lower())
     matrix_dict['name'] = matrix_dict['name'].format(sn=sn)
     return matrix_dict
