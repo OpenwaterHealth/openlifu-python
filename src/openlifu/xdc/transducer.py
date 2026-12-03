@@ -94,7 +94,7 @@ class Transducer:
     module_invert: Annotated[List[bool], OpenLIFUFieldData("Invert polarity", "Whether to invert the polarity of the transducer output, per module")] = field(default_factory=lambda: [False])
     """Whether to invert the polarity of the transducer output"""
 
-    sensitivity_reference: Annotated[Literal["source", "focal_gain_lut"], OpenLIFUFieldData("Sensitivity reference", "What the sensitivity is referenced to: 'source' (source pressure per volt at the element face) or 'focal_gain_lut' (back-calculated from a measured focal pressure through openlifu.xdc.util.FOCAL_GAIN_LUT)")] = "source"
+    sensitivity_reference: Annotated[Literal["focal_gain_lut", "source"], OpenLIFUFieldData("Sensitivity reference", "What the sensitivity is referenced to: 'focal_gain_lut' (legacy; assumed when the field is absent: back-calculated from a measured focal pressure through openlifu.xdc.util.FOCAL_GAIN_LUT) or 'source' (source pressure per volt at the element face)")] = "focal_gain_lut"
     """What `sensitivity` is referenced to.
 
     ``"source"``: the source pressure per volt at the element face, used as is.
@@ -125,7 +125,12 @@ class Transducer:
             self.sensitivity = sorted(((float(f), float(v)) for f, v in self.sensitivity), key=lambda t: t[0])
 
     def get_sensitivity_correction(self, frequency: float) -> float:
-        """Factor that turns `sensitivity` into source pressure per volt (see `sensitivity_reference`)."""
+        """Factor that turns `sensitivity` into source pressure per volt (see `sensitivity_reference`).
+
+        A legacy ('focal_gain_lut') sensitivity is scaled by FOCAL_GAIN_LUT / STEADY_FOCAL_GAIN_LUT
+        where the steady table is defined (375-410 kHz). Outside it no steady-state counterpart
+        exists, so the sensitivity is used as is, which is how it was used before.
+        """
         if self.sensitivity_reference == "source":
             return 1.0
         if self.sensitivity_reference == "focal_gain_lut":
@@ -133,9 +138,7 @@ class Transducer:
             f_lo, f_hi = float(STEADY_FOCAL_GAIN_LUT.f0.min()), float(STEADY_FOCAL_GAIN_LUT.f0.max())
             x_lo, x_hi = float(STEADY_FOCAL_GAIN_LUT.crosstalk.min()), float(STEADY_FOCAL_GAIN_LUT.crosstalk.max())
             if not (f_lo <= frequency <= f_hi and x_lo <= self.crosstalk_frac <= x_hi):
-                raise ValueError(
-                    f"sensitivity_reference='focal_gain_lut' covers {f_lo:g}-{f_hi:g} Hz and crosstalk "
-                    f"{x_lo:g}-{x_hi:g}; got {frequency:g} Hz, crosstalk {self.crosstalk_frac:g}.")
+                return 1.0
             point = {"f0": frequency, "crosstalk": self.crosstalk_frac}
             return float(FOCAL_GAIN_LUT.interp(**point) / STEADY_FOCAL_GAIN_LUT.interp(**point))
         raise ValueError(f"Unknown sensitivity_reference {self.sensitivity_reference!r}")
