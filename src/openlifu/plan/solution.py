@@ -430,8 +430,6 @@ class Solution:
             param_constraints = {}
         solution_analysis = SolutionAnalysis()
 
-        dt = 1 / (self.pulse.frequency * 20)
-
         if simulation_result is None:
             if self.simulation_result is None or len(self.simulation_result)==0:
                 raise ValueError("No simulation result provided for analysis, and no simulation result found in the Solution.")
@@ -444,11 +442,9 @@ class Solution:
         if options.sidelobe_radius is np.nan:
             options.sidelobe_radius = options.mainlobe_radius
 
-        standoff_Z = options.standoff_density * 1500
         c_tic = 40e-3  # W cm-1
         A_cm = self.transducer.get_area("cm")
         d_eq_cm = np.sqrt(4*A_cm / np.pi)
-        ele_sizes_cm2 = np.array([elem.get_area("cm") for elem in self.transducer.elements])
 
         solution_analysis.duty_cycle_pulse_train_pct = self.get_pulsetrain_dutycycle()*100
         solution_analysis.duty_cycle_sequence_pct = self.get_sequence_dutycycle()*100
@@ -475,14 +471,11 @@ class Solution:
             apodization = self.apodizations[focus_index]
             origin = self.transducer.get_effective_origin(apodizations=apodization, units=options.distance_units)
 
-            p0_Pa = np.max(self.transducer.calc_output(
-                cycles=1,
-                frequency=self.pulse.frequency,
-                dt=dt,
-                delays=self.delays[focus_index, :],
+            p0_Pa = self.transducer.get_element_amplitudes(
+                self.pulse.frequency,
                 apod=self.apodizations[focus_index, :],
                 amplitude=self.pulse.amplitude * self.voltage,
-            ), axis=1)
+            )
 
             mainlobe_mask = mainlobe_masks.isel(focal_point_index=focus_index)
             sidelobe_mask = sidelobe_masks.isel(focal_point_index=focus_index)
@@ -554,9 +547,15 @@ class Solution:
 
             solution_analysis.global_pnp_MPa += [float(pnp_MPa.where(z_mask).max())]
             solution_analysis.global_isppa_Wcm2 += [float(ipa_Wcm2.where(z_mask).max())]
-            i0_Wcm2 = (p0_Pa**2 / (2*standoff_Z)) * 1e-4
-            i0ta_Wcm2 = i0_Wcm2 * solution_analysis.duty_cycle_sequence_pct/100
-            power_W[focus_index] = np.mean(np.sum(i0ta_Wcm2 * ele_sizes_cm2 * self.apodizations[focus_index, :]))
+            radiated_W = self.transducer.calc_radiated_power(
+                self.pulse.frequency,
+                delays=self.delays[focus_index, :],
+                apod=self.apodizations[focus_index, :],
+                amplitude=self.pulse.amplitude * self.voltage,
+                density=options.standoff_density,
+                sound_speed=options.standoff_sound_speed,
+            )
+            power_W[focus_index] = radiated_W * solution_analysis.duty_cycle_sequence_pct/100
             TIC[focus_index] = power_W[focus_index] / (d_eq_cm * c_tic)
             solution_analysis.p0_MPa += [1e-6*np.max(p0_Pa)]
         solution_analysis.global_ispta_mWcm2 = float(ita_mWcm2.where(z_mask).max())
