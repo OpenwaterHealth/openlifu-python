@@ -59,7 +59,9 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.x"
+          # Not "3.x": k-wave-python (0.4.0 and 0.6.2) pins numpy<2.3 and an old scipy,
+          # which have no Python 3.14 wheels. Move to "3.x" when k-wave-python allows it.
+          python-version: "3.13"
       - uses: pre-commit/action@v3.0.1
         with:
           extra_args: --hook-stage manual --all-files
@@ -75,7 +77,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.10", "3.12", "3.13"]
         runs-on: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:

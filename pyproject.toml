@@ -24,13 +24,14 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Scientific/Engineering",
   "Typing :: Typed",
 ]
 dynamic = ["version"]
 dependencies = [
   "xarray[io]",
-  "numpy<2",
+  "numpy>=2.0.0",
   "pandas",
   "pint",
   "scipy",
@@ -72,7 +73,7 @@ cloud = [
 photogrammetry = [
   "embreex; platform_machine=='x86_64' or platform_machine=='AMD64'",
   "opencv-contrib-python",
-  "onnxruntime==1.18.0",
+  "onnxruntime>=1.20.0",
   "trimesh",
   "scikit-image",
   "vtk",
