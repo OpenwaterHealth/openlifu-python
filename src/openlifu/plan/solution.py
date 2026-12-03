@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import base64
-from copy import deepcopy
 import json
 import logging
 import tempfile
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +16,6 @@ import xarray as xa
 from openlifu.bf import Pulse, Sequence
 from openlifu.bf.focal_patterns import FocalPattern
 from openlifu.geo.point import Point
-from openlifu.plan import solution
 from openlifu.plan.param_constraint import ParameterConstraint
 from openlifu.plan.solution_analysis import (
     SolutionAnalysis,
@@ -300,7 +299,7 @@ class Solution:
         pnp_MPa_all = rescale_data_arr(simulation_result_scaled['p_min'],"MPa")
         ipa_Wcm2_all = rescale_data_arr(simulation_result_scaled['intensity'], "W/cm^2")
 
-        if np.isnan(options.sidelobe_radius):
+        if options.sidelobe_radius is not None and np.isnan(options.sidelobe_radius):
             options.sidelobe_radius = options.mainlobe_radius
 
         standoff_Z = options.standoff_density * 1500

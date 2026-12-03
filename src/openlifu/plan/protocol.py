@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
