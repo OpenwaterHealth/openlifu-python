@@ -12,7 +12,6 @@ from openlifu.util.annotations import OpenLIFUFieldData
 from openlifu.util.units import getunitconversion
 from openlifu.xdc.element import (
     Element,
-    generate_drive_signal,
     sensitivity_at_frequency,
 )
 
@@ -95,6 +94,19 @@ class Transducer:
     module_invert: Annotated[List[bool], OpenLIFUFieldData("Invert polarity", "Whether to invert the polarity of the transducer output, per module")] = field(default_factory=lambda: [False])
     """Whether to invert the polarity of the transducer output"""
 
+    sensitivity_reference: Annotated[Literal["focal_gain_lut", "source"], OpenLIFUFieldData("Sensitivity reference", "What the sensitivity is referenced to: 'focal_gain_lut' (legacy; assumed when the field is absent: back-calculated from a measured focal pressure through openlifu.xdc.util.FOCAL_GAIN_LUT) or 'source' (source pressure per volt at the element face)")] = "focal_gain_lut"
+    """What `sensitivity` is referenced to.
+
+    ``"source"``: the source pressure per volt at the element face, used as is.
+
+    ``"focal_gain_lut"``: back-calculated from a hydrophone focal pressure as
+    PNP / (focal gain x volts), with the focal gain from
+    `openlifu.xdc.util.FOCAL_GAIN_LUT`. That table was made with the earlier
+    simulation engine, which took the transient peak of the switch-on response,
+    so the source pressure is scaled by FOCAL_GAIN_LUT / STEADY_FOCAL_GAIN_LUT to
+    reproduce the measured focal pressure with the steady-state engine.
+    """
+
     def _normalize_standoff_transform(self) -> None:
         self.standoff_transform = np.array(self.standoff_transform, dtype=float)
         if self.standoff_transform.shape != (4, 4):
@@ -112,25 +124,103 @@ class Transducer:
         elif isinstance(self.sensitivity, list):
             self.sensitivity = sorted(((float(f), float(v)) for f, v in self.sensitivity), key=lambda t: t[0])
 
+    def get_sensitivity_correction(self, frequency: float) -> float:
+        """Factor that turns `sensitivity` into source pressure per volt (see `sensitivity_reference`).
+
+        A legacy ('focal_gain_lut') sensitivity is scaled by FOCAL_GAIN_LUT / STEADY_FOCAL_GAIN_LUT
+        where the steady table is defined (375-410 kHz). Outside it no steady-state counterpart
+        exists, so the sensitivity is used as is, which is how it was used before.
+        """
+        if self.sensitivity_reference == "source":
+            return 1.0
+        if self.sensitivity_reference == "focal_gain_lut":
+            from openlifu.xdc.util import FOCAL_GAIN_LUT, STEADY_FOCAL_GAIN_LUT
+            f_lo, f_hi = float(STEADY_FOCAL_GAIN_LUT.f0.min()), float(STEADY_FOCAL_GAIN_LUT.f0.max())
+            x_lo, x_hi = float(STEADY_FOCAL_GAIN_LUT.crosstalk.min()), float(STEADY_FOCAL_GAIN_LUT.crosstalk.max())
+            if not (f_lo <= frequency <= f_hi and x_lo <= self.crosstalk_frac <= x_hi):
+                return 1.0
+            point = {"f0": frequency, "crosstalk": self.crosstalk_frac}
+            return float(FOCAL_GAIN_LUT.interp(**point) / STEADY_FOCAL_GAIN_LUT.interp(**point))
+        raise ValueError(f"Unknown sensitivity_reference {self.sensitivity_reference!r}")
+
+    def get_element_amplitudes(self, frequency: float, apod: np.ndarray | None = None, amplitude: float = 1.0) -> np.ndarray:
+        """Source pressure amplitude of each element (Pa) for a drive of `amplitude` volts."""
+        apod = np.ones(self.numelements()) if apod is None else np.asarray(apod, dtype=float)
+        scale = amplitude * sensitivity_at_frequency(self.sensitivity, frequency) * self.get_sensitivity_correction(frequency)
+        return scale * apod * np.array([element.get_sensitivity(frequency) for element in self.elements])
+
+    def apply_crosstalk(self, signals: np.ndarray) -> np.ndarray:
+        """Add `crosstalk_frac` of each element's signal to every element within `crosstalk_dist` (m).
+
+        `signals` has one row per element: drive waveforms, or complex phasors. The spill is an
+        amplitude fraction, added on top of the receiving element's own drive, including to
+        elements that apodization switches off.
+        """
+        if self.crosstalk_frac == 0:
+            return signals
+        positions = self.get_positions(units="m")
+        distance = np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=-1)
+        coupling = ((distance <= self.crosstalk_dist) & ~np.eye(self.numelements(), dtype=bool)).astype(float)
+        return signals + self.crosstalk_frac * (coupling @ signals)
+
     def calc_output(self, cycles: float, frequency: float, dt: float, delays: np.ndarray = None, apod: np.ndarray = None, amplitude: float = 1.0) -> np.ndarray:
-        if delays is None:
-            delays = np.zeros(self.numelements())
-        if apod is None:
-            apod = np.ones(self.numelements())
-        drive_signal = generate_drive_signal(cycles=cycles, frequency=frequency, dt=dt, amplitude=amplitude)
-        base_output = drive_signal * sensitivity_at_frequency(self.sensitivity, frequency)
-        outputs = [
-            np.concatenate(
-                [np.zeros(int(delay / dt)), a * sensitivity_at_frequency(element.sensitivity, frequency) * base_output],
-                axis=0,
-            )
-            for element, delay, a, in zip(self.elements, delays, apod)
-        ]
-        max_len = max([len(o) for o in outputs])
-        output_signal = np.zeros([self.numelements(), max_len])
-        for i, o in enumerate(outputs):
-            output_signal[i, :len(o)] = o
-        return output_signal
+        """Drive waveform of each element (Pa at the element face), one row per element.
+
+        Each element plays `cycles` cycles of a sine starting exactly at its delay, so delays are
+        not rounded to the time step. Crosstalk is not included (see `apply_crosstalk`).
+        """
+        if dt <= 0 or frequency <= 0 or cycles <= 0:
+            raise ValueError("dt, frequency and cycles must be positive.")
+        delays = np.zeros(self.numelements()) if delays is None else np.asarray(delays, dtype=float)
+        amplitudes = self.get_element_amplitudes(frequency, apod=apod, amplitude=amplitude)
+        n_samples = max(1, int(np.round(cycles / (frequency * dt))))
+        n_total = int(np.ceil(np.max(delays) / dt)) + n_samples
+        t = np.arange(n_total, dtype=np.float64) * dt - delays[:, None]
+        on = (t >= 0) & (t < n_samples * dt)
+        return amplitudes[:, None] * np.sin(2 * np.pi * frequency * t) * on
+
+    def calc_radiated_power(self, frequency: float, delays: np.ndarray | None = None, apod: np.ndarray | None = None,
+                            amplitude: float = 1.0, density: float = 1000.0, sound_speed: float = 1500.0,
+                            include_crosstalk: bool = True) -> float:
+        """Acoustic power (W) radiated by a continuous drive, crosstalk included.
+
+        Each element face is treated as a baffled velocity source with normal velocity
+        p/(density*sound_speed), where p is the element's drive (as k-Wave's source models it in
+        the forward half-space). The power then depends on element size and on the phases of
+        nearby elements through the mutual radiation resistance:
+
+            P = (w rho / 4 pi) sum_pq Re(v_p v_q*) sin(k r_pq) / r_pq dS_p dS_q
+
+        over patches of at most a tenth of a wavelength on each face.
+        """
+        omega = 2 * np.pi * frequency
+        k = omega / sound_speed
+        delays = np.zeros(self.numelements()) if delays is None else np.asarray(delays, dtype=float)
+        phasors = self.get_element_amplitudes(frequency, apod=apod, amplitude=amplitude) * np.exp(-1j * omega * delays)
+        if include_crosstalk:
+            phasors = self.apply_crosstalk(phasors)
+        h = sound_speed / frequency / 10
+        points, velocities, areas = [], [], []
+        for element, phasor in zip(self.elements, phasors):
+            if phasor == 0:
+                continue
+            width, length = element.get_size(units="m")
+            nw, nl = int(np.ceil(width / h)), int(np.ceil(length / h))
+            u, v = np.meshgrid((np.arange(nw) + 0.5) / nw - 0.5, (np.arange(nl) + 0.5) / nl - 0.5, indexing="ij")
+            local = np.stack([u.ravel() * width, v.ravel() * length, np.zeros(u.size), np.ones(u.size)])
+            points.append((element.get_matrix(units="m") @ local)[:3].T)
+            velocities.append(np.full(u.size, phasor / (density * sound_speed)))
+            areas.append(np.full(u.size, width * length / u.size))
+        if not points:
+            return 0.0
+        points, velocities, areas = np.concatenate(points), np.concatenate(velocities), np.concatenate(areas)
+        weighted = velocities * areas
+        total = 0.0
+        for start in range(0, len(points), 1024):
+            r = np.linalg.norm(points[start:start + 1024, None, :] - points[None, :, :], axis=-1)
+            kernel = np.where(r > 0, np.sin(k * r) / np.where(r > 0, r, 1.0), k)
+            total += float(np.real(np.sum(weighted[start:start + 1024, None] * np.conj(weighted)[None, :] * kernel)))
+        return omega * density / (4 * np.pi) * total
 
     def copy(self):
         return copy.deepcopy(self)

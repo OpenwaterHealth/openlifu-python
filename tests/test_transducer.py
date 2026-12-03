@@ -962,3 +962,80 @@ def test_template_geometry_rejects_incompatible_units():
     template.modules[0].units = "s"
     with pytest.raises(ValueError, match="Unit type mismatch"):
         TransducerArray.from_module_user_configs(_physical_module_configs(["cm"]), template=template)
+
+
+def test_transducer_calc_output_uses_exact_fractional_delays():
+    transducer = Transducer.gen_matrix_array(nx=2, ny=1, pitch=5, kerf=0.3, units="mm", sensitivity=2.0, sensitivity_reference="source")
+    frequency, dt, cycles = 400e3, 2e-7, 3
+    delays = np.array([0.0, 0.37 * dt])  # second element starts between samples
+    output = transducer.calc_output(cycles=cycles, frequency=frequency, dt=dt, delays=delays, amplitude=1.5)
+    t = np.arange(output.shape[1]) * dt
+    n_samples = int(np.round(cycles / (frequency * dt)))  # pulse length in whole samples, as before
+    on = (t >= delays[1]) & (t < delays[1] + n_samples * dt)
+    expected = 3.0 * np.sin(2 * np.pi * frequency * (t - delays[1])) * on
+    np.testing.assert_allclose(output[1], expected, atol=1e-12)
+    assert output[1, 0] == 0.0  # not started yet: the delay is not truncated to sample 0
+
+
+def test_transducer_apply_crosstalk_adds_amplitude_fraction_to_edge_neighbours():
+    transducer = Transducer.gen_matrix_array(nx=3, ny=3, pitch=5, kerf=0.3, units="mm")
+    transducer.crosstalk_frac = 0.1
+    transducer.crosstalk_dist = 5.05e-3
+    phasors = np.zeros(9, dtype=complex)
+    centre = int(np.argmin(np.linalg.norm(transducer.get_positions(units="mm"), axis=1)))
+    phasors[centre] = 1j
+    out = transducer.apply_crosstalk(phasors)
+    distance = np.linalg.norm(transducer.get_positions(units="mm") - transducer.get_positions(units="mm")[centre], axis=1)
+    assert out[centre] == 1j
+    np.testing.assert_allclose(out[np.isclose(distance, 5.0)], 0.1j)  # 4 edge neighbours, apodized-off or not
+    np.testing.assert_allclose(out[distance > 6.0], 0.0)  # diagonals are 7.07 mm away
+    transducer.crosstalk_frac = 0.0
+    assert transducer.apply_crosstalk(phasors) is phasors
+
+
+def test_transducer_calc_radiated_power_matches_baffled_piston_theory():
+    rho, c, f = 1000.0, 1500.0, 400e3
+    transducer = Transducer.gen_matrix_array(nx=8, ny=8, pitch=5, kerf=0.0, units="mm", sensitivity=1e5, sensitivity_reference="source")
+    p0 = 1e5 * 2.0
+    plane_wave_W = p0**2 / (2 * rho * c) * transducer.get_area("m")
+    # A 40 mm in-phase piston radiates close to the plane-wave value ...
+    assert transducer.calc_radiated_power(f, amplitude=2.0, density=rho, sound_speed=c) == pytest.approx(plane_wave_W, rel=0.02)
+    # ... a lone 5 mm element (ka ~ 4) a few percent less ...
+    apod = np.zeros(64)
+    apod[0] = 1.0
+    single_W = transducer.calc_radiated_power(f, apod=apod, amplitude=2.0, density=rho, sound_speed=c)
+    assert 0.88 < single_W / (plane_wave_W / 64) < 0.98
+    # ... and crosstalk spilled in phase onto neighbours adds power.
+    transducer.crosstalk_frac, transducer.crosstalk_dist = 0.12, 5.05e-3
+    assert transducer.calc_radiated_power(f, apod=apod, amplitude=2.0, density=rho, sound_speed=c) > single_W * 1.02
+    assert transducer.calc_radiated_power(f, apod=apod, amplitude=2.0, density=rho, sound_speed=c,
+                                          include_crosstalk=False) == pytest.approx(single_W)
+
+
+def test_transducer_sensitivity_correction():
+    from openlifu.xdc.util import FOCAL_GAIN_LUT, STEADY_FOCAL_GAIN_LUT
+    transducer = Transducer.gen_matrix_array(nx=2, ny=2, pitch=5, kerf=0.3, units="mm", sensitivity=2950.0)
+    transducer.crosstalk_frac = 0.12
+    assert transducer.sensitivity_reference == "focal_gain_lut"  # existing calibrations keep their meaning
+    assert Transducer.from_dict({k: v for k, v in transducer.to_dict().items() if k != "sensitivity_reference"}).sensitivity_reference == "focal_gain_lut"
+    expected = float(FOCAL_GAIN_LUT.interp(f0=400e3, crosstalk=0.12) / STEADY_FOCAL_GAIN_LUT.interp(f0=400e3, crosstalk=0.12))
+    assert transducer.get_sensitivity_correction(400e3) == pytest.approx(expected)
+    assert 1.0 < expected < 1.1  # the legacy table took the switch-on overshoot as the gain
+    np.testing.assert_allclose(transducer.get_element_amplitudes(400e3, amplitude=10.0), 2950.0 * 10.0 * expected)
+    assert transducer.get_sensitivity_correction(155e3) == 1.0  # no steady table there: used as before
+    transducer.sensitivity_reference = "source"
+    assert transducer.get_sensitivity_correction(400e3) == 1.0
+    roundtrip = Transducer.from_json(transducer.to_json())
+    assert roundtrip.sensitivity_reference == "source"
+
+
+@pytest.mark.parametrize(("module_kHz", "freqs_kHz"), [(400, [390, 400, 410]), (155, [150, 155, 160])])
+def test_report_to_matrix_dict_sensitivity_reference(module_kHz, freqs_kHz):
+    import pandas as pd
+
+    from openlifu.xdc.util import report_to_matrix_dict
+    header = pd.DataFrame({"Section": ["info"] * 3, "Item": ["sn", "freq", "voltage"], "Value": ["TX-01", module_kHz, 10.0]}, index=["B.1", "B.2", "E.1"])
+    pnp = pd.DataFrame({"Section": "freq", "Item": [f"PNP ({f} kHz)" for f in freqs_kHz], "Value": [0.3] * len(freqs_kHz)}, index=[f"F.{i}" for i in range(len(freqs_kHz))])
+    matrix_dict = report_to_matrix_dict(pd.concat([header, pnp]))
+    assert matrix_dict["sensitivity_reference"] == "focal_gain_lut"  # back-calculated through FOCAL_GAIN_LUT
+    assert len(matrix_dict["sensitivity"]) == len(freqs_kHz)
