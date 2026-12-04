@@ -1,0 +1,4 @@
+# DCO app configuration (https://github.com/dcoapp/app)
+# Let an author sign off earlier commits with a remediation commit instead of rewriting history.
+allowRemediationCommits:
+  individual: true
