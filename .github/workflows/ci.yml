@@ -58,6 +58,7 @@ jobs:
         with:
           fetch-depth: 0
       - uses: actions/setup-python@v7
+        id: setup-python
         with:
           # Not "3.x": k-wave-python (0.4.0 and 0.6.2) pins numpy<2.3 and an old scipy,
           # which have no Python 3.14 wheels. Move to "3.x" when k-wave-python allows it.
@@ -68,7 +69,8 @@ jobs:
       - name: Run PyLint
         run: |
           echo "::add-matcher::$GITHUB_WORKSPACE/.github/matchers/pylint.json"
-          pipx run nox -s pylint
+          # pipx would otherwise run nox (and the pylint venv) on its own default Python.
+          pipx run --python "${{ steps.setup-python.outputs.python-path }}" nox -s pylint
 
   checks:
     name: Check Python ${{ matrix.python-version }} on ${{ matrix.runs-on }}
