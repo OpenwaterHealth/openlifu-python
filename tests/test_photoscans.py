@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import ExifTags, Image
 from vtk import VTK_UNSIGNED_SHORT, vtkImageData, vtkPoints, vtkPolyData
 
 from openlifu.db.database import Database
@@ -14,6 +15,7 @@ from openlifu.nav.photoscan import (
     _make_pairs_sequential,
     _make_pairs_sequential_loop,
     _make_pairs_spatial,
+    _save_resized_image,
     apply_exif_orientation_numpy,
     convert_between_ras_and_lps,
     convert_numpy_to_vtkimage,
@@ -22,6 +24,46 @@ from openlifu.nav.photoscan import (
     load_data_from_photoscan,
     preprocess_image_modnet,
 )
+
+
+@pytest.mark.parametrize("orientation", [1, 6])
+def test_resized_image_exif(tmp_path: Path, orientation: int):
+    """Keep the stored pixel dimensions independent of the display rotation."""
+    source = tmp_path / "source.jpg"
+    output = tmp_path / "resized.jpg"
+    tags = ExifTags.Base
+    exif = Image.Exif()
+    exif[tags.Make] = "Google"
+    exif[tags.Model] = "Pixel 10a"
+    exif[tags.Orientation] = orientation
+    exif[tags.ImageWidth], exif[tags.ImageLength] = 400, 300
+    exif[ExifTags.IFD.Exif] = {
+        tags.ExifImageWidth: 400,
+        tags.ExifImageHeight: 300,
+        tags.FocalLength: 5,
+    }
+    Image.new("RGB", (400, 300)).save(source, exif=exif)
+    original = source.read_bytes()
+    with Image.open(source) as image:
+        _save_resized_image(image.resize((136, 102)), output)
+
+    assert source.read_bytes() == original
+    with Image.open(output) as image:
+        metadata = image.getexif()
+        camera = metadata.get_ifd(ExifTags.IFD.Exif)
+        assert (metadata[tags.ImageWidth], metadata[tags.ImageLength]) == image.size
+        assert (camera[tags.ExifImageWidth], camera[tags.ExifImageHeight]) == image.size
+        assert metadata[tags.Orientation] == orientation
+        assert metadata[tags.Make] == "Google"
+        assert metadata[tags.Model] == "Pixel 10a"
+        assert camera[tags.FocalLength] == 5
+
+
+def test_resized_image_without_exif(tmp_path: Path):
+    output = tmp_path / "untagged.jpg"
+    _save_resized_image(Image.new("RGB", (32, 24)), output)
+    with Image.open(output) as image:
+        assert not image.getexif()
 
 
 @pytest.fixture()
