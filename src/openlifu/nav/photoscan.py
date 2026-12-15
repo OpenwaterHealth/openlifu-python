@@ -16,7 +16,7 @@ from typing import Annotated, Any, Callable, Dict, List, Tuple
 
 import numpy as np
 import vtk
-from PIL import Image
+from PIL import ExifTags, Image
 
 from openlifu.util.annotations import OpenLIFUFieldData
 from openlifu.util.assets import download_and_install_modnet, get_modnet_path
@@ -289,6 +289,26 @@ _nodes = [  "FeatureExtraction_1",
             "Texturing_1",
             "Publish_1" ]
 
+def _save_resized_image(image: Image.Image, path: Path) -> None:
+    """Save a Meshroom input copy with EXIF dimensions matching its pixels."""
+    exif = image.getexif()
+    # Pillow retains the source dimensions after resize. CameraInit compares
+    # these with the stored raster, before applying the orientation tag.
+    dimensions = {
+        ExifTags.Base.ImageWidth: image.width,
+        ExifTags.Base.ImageLength: image.height,
+        ExifTags.Base.ExifImageWidth: image.width,
+        ExifTags.Base.ExifImageHeight: image.height,
+    }
+    # Cameras may write dimensions in IFD0, the Exif sub-IFD, or both.
+    # Only update existing tags so untagged inputs stay untagged.
+    for tags in (exif, exif.get_ifd(ExifTags.IFD.Exif)):
+        for tag, value in dimensions.items():
+            if tag in tags:
+                tags[tag] = value
+    image.save(path, exif=exif if exif else b"")
+
+
 def run_reconstruction(
     images: list[Path],
     pipeline_name: str = "default_pipeline",
@@ -413,7 +433,7 @@ def run_reconstruction(
             )
 
         img = img.resize((resize_width, resize_height), Image.Resampling.LANCZOS)
-        img.save( images_dir / image.name, exif=img.getexif())
+        _save_resized_image(img, images_dir / image.name)
         new_paths.append(images_dir / image.name)
     durations["ImageResizing"] = time.perf_counter() - start_time
 
