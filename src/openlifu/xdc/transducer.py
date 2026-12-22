@@ -117,6 +117,16 @@ class Transducer:
     crosstalk_dist: Annotated[float, OpenLIFUFieldData("Crosstalk distance", "Distance within which elements experience crosstalk")] = 0.0
     """Distance within which elements experience crosstalk"""
 
+    crosstalk_delay: Annotated[float, OpenLIFUFieldData("Crosstalk delay", "Time (s) by which the crosstalk signal lags the element it comes from")] = 0.0
+    """Time (s) by which the crosstalk signal lags the element it comes from. More than a quarter and less than three
+    quarters of a period takes output away from neighbors driven in step, rather than adding to it."""
+
+    crosstalk_driven_only: Annotated[bool, OpenLIFUFieldData("Crosstalk between driven elements only", "Whether crosstalk reaches only elements that are themselves driven")] = False
+    """Whether crosstalk reaches only elements that are themselves driven (non-zero apodization)"""
+
+    edge_blur: Annotated[float, OpenLIFUFieldData("Edge blur", "Gaussian sigma (m) that softens the edges of every element in simulation")] = 0.0
+    """Gaussian sigma (m) that softens the edges of every element in simulation. 0 gives sharp-edged pistons."""
+
     module_invert: Annotated[List[bool], OpenLIFUFieldData("Invert polarity", "Whether to invert the polarity of the transducer output, per module")] = field(default_factory=lambda: [False])
     """Whether to invert the polarity of the transducer output"""
 
@@ -130,6 +140,10 @@ class Transducer:
         if self.name == "":
             self.name = self.id
         self._normalize_standoff_transform()
+        if self.crosstalk_delay < 0:
+            raise ValueError("crosstalk_delay must not be negative.")
+        if self.edge_blur < 0:
+            raise ValueError("edge_blur must not be negative.")
         for element in self.elements:
             element.rescale(self.units)
         if self.sensitivity is None:
@@ -156,7 +170,9 @@ class Transducer:
             f"  Units: {self.units}",
             f"  Sensitivity: {_format_sensitivity_summary(self.sensitivity)}",
             f"  Crosstalk: frac={_format_scalar(self.crosstalk_frac)}, "
-            f"dist={_format_scalar(self.crosstalk_dist)} m",
+            f"dist={_format_scalar(self.crosstalk_dist, precision=6)} m, "
+            f"delay={_format_scalar(self.crosstalk_delay * 1e6)} us, driven_only={self.crosstalk_driven_only}",
+            f"  Edge blur: {_format_scalar(self.edge_blur * 1e3)} mm",
             f"  Meshes: registration={self.registration_surface_filename}, "
             f"body={self.transducer_body_filename}",
         ]
@@ -247,20 +263,53 @@ class Transducer:
             delays = np.zeros(self.numelements())
         if apod is None:
             apod = np.ones(self.numelements())
-        drive_signal = generate_drive_signal(cycles=cycles, frequency=frequency, dt=dt, amplitude=amplitude)
-        base_output = drive_signal * sensitivity_at_frequency(self.sensitivity, frequency)
-        outputs = [
-            np.concatenate(
-                [np.zeros(int(delay / dt)), a * sensitivity_at_frequency(element.sensitivity, frequency) * base_output],
-                axis=0,
-            )
-            for element, delay, a, in zip(self.elements, delays, apod)
-        ]
+        module_sensitivity = sensitivity_at_frequency(self.sensitivity, frequency)
+        outputs = []
+        for element, delay, a in zip(self.elements, delays, apod):
+            # The drive starts at `delay` exactly: its first sample is the next one on the time grid, taken at the
+            # matching phase. Rounding the start to the grid would shift the phase by up to 360 * frequency * dt deg.
+            n_start = max(0, int(np.ceil(delay / dt - 1e-6)))
+            drive_signal = generate_drive_signal(cycles=cycles, frequency=frequency, dt=dt, amplitude=amplitude,
+                                                 t_offset=max(0.0, n_start * dt - delay))
+            gain = a * sensitivity_at_frequency(element.sensitivity, frequency) * module_sensitivity
+            outputs.append(np.concatenate([np.zeros(n_start), gain * drive_signal], axis=0))
         max_len = max([len(o) for o in outputs])
         output_signal = np.zeros([self.numelements(), max_len])
         for i, o in enumerate(outputs):
             output_signal[i, :len(o)] = o
         return output_signal
+
+    def apply_crosstalk(self, signals: np.ndarray, dt: float, apod: np.ndarray | None = None) -> np.ndarray:
+        """Add to every element's signal `crosstalk_frac` of each neighbor's, `crosstalk_delay` later.
+
+        Args:
+            signals: element signals (elements x time samples)
+            dt: time step (s)
+            apod: apodizations, which tell the driven elements apart when `crosstalk_driven_only` is set.
+                None means that all are driven.
+
+        Returns: element signals with crosstalk. Longer than the input by the delay, if there is one.
+        """
+        if self.crosstalk_frac == 0:
+            return signals
+        positions = np.array(self.get_positions(units="m"))
+        dist = np.linalg.norm(positions[:, None] - positions[None], axis=-1)
+        neighbor = dist <= self.crosstalk_dist
+        np.fill_diagonal(neighbor, False)
+        if self.crosstalk_driven_only and apod is not None:
+            neighbor &= (np.asarray(apod) != 0)[:, None]
+        spill = self.crosstalk_frac * (neighbor.astype(float) @ signals)
+        if self.crosstalk_delay == 0:
+            return signals + spill
+        n = self.crosstalk_delay / dt
+        whole = int(np.floor(n + 1e-6))
+        part = max(0.0, n - whole)
+        out = np.zeros((signals.shape[0], signals.shape[1] + whole + 1))
+        out[:, :signals.shape[1]] = signals
+        # linear interpolation between the two samples either side of the delay
+        out[:, whole:whole + signals.shape[1]] += (1 - part) * spill
+        out[:, whole + 1:whole + 1 + signals.shape[1]] += part * spill
+        return out
 
     def copy(self):
         return copy.deepcopy(self)

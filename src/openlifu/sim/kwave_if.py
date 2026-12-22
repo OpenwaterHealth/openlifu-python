@@ -79,6 +79,39 @@ def get_source(kgrid, karray, source_sig):
     source.p = karray.get_distributed_source_signal(kgrid, source_sig)
     return source
 
+def blur_source(source, arr: Transducer, spacing_mm: List[float]):
+    """Soften the edges of every element: blur the source plane laterally with a Gaussian of sigma `arr.edge_blur`.
+
+    The total drive is unchanged. The blur is applied on the simulation grid, so it needs a flat array that faces along
+    the grid's third axis.
+    """
+    from scipy.ndimage import gaussian_filter1d
+    z = np.array(arr.get_positions(units="mm"))[:, 2]
+    tilt = np.array([el.get_angle(units="deg")[:2] for el in arr.elements])
+    if np.ptp(z) > 1e-3 or np.abs(tilt).max() > 1e-3:
+        raise NotImplementedError("edge_blur needs a flat array facing along the third grid axis")
+    mask = np.asarray(source.p_mask).astype(bool)
+    signals = np.asarray(source.p)
+    ix, iy, iz = np.unravel_index(np.flatnonzero(mask.ravel(order="F")), mask.shape, order="F")
+    planes = np.unique(iz)
+    sigma = [arr.edge_blur * 1e3 / d for d in spacing_mm[:2]]
+    pad = [int(np.ceil(4 * s)) for s in sigma]
+    x0, x1 = max(0, ix.min() - pad[0]), min(mask.shape[0], ix.max() + pad[0] + 1)
+    y0, y1 = max(0, iy.min() - pad[1]), min(mask.shape[1], iy.max() + pad[1] + 1)
+    vol = np.zeros((x1 - x0, y1 - y0, len(planes), signals.shape[1]), np.float32)
+    vol[ix - x0, iy - y0, np.searchsorted(planes, iz)] = signals
+    vol = gaussian_filter1d(vol, sigma[0], axis=0, mode="constant")
+    vol = gaussian_filter1d(vol, sigma[1], axis=1, mode="constant")
+    peak = np.abs(vol).max(axis=-1)
+    keep = peak > 1e-4 * peak.max()
+    new_mask = np.zeros(mask.shape, bool)
+    for n, plane in enumerate(planes):
+        new_mask[x0:x1, y0:y1, plane] = keep[:, :, n]
+    jx, jy, jz = np.unravel_index(np.flatnonzero(new_mask.ravel(order="F")), mask.shape, order="F")
+    source.p_mask = new_mask.astype(np.asarray(source.p_mask).dtype)
+    source.p = vol[jx - x0, jy - y0, np.searchsorted(planes, jz)]
+    return source
+
 def run_simulation(arr: Transducer,
                    params: xa.Dataset,
                    delays: np.ndarray | None = None,
@@ -160,28 +193,16 @@ def run_simulation(arr: Transducer,
     else:
         source_mat = arr.calc_output(amplitude=amplitude, cycles=cycles, frequency=freq, dt=kgrid.dt, delays=delays, apod=apod)
         source_mat = source_mat[:, :kgrid.Nt]
-    if arr.crosstalk_frac != 0:
-        # Simulate crosstalk by accumulating fraction of the source signal from each element into
-        # its neighbors within a certain distance. This is a simple model of crosstalk and may
-        # not capture all the complexities of real crosstalk, but it can be useful for testing
-        # and simulation purposes.
-        crosstalk_mat = source_mat.copy()
-        positions = arr.get_positions(units="m")
-        for src_idx in range(arr.numelements()):
-            for dst_idx in range(arr.numelements()):
-                if src_idx == dst_idx:
-                    continue
-                src_pos = np.array(positions[src_idx])
-                dst_pos = np.array(positions[dst_idx])
-                dist = np.linalg.norm(src_pos - dst_pos)
-                if dist <= arr.crosstalk_dist:
-                    crosstalk_mat[dst_idx,:] += arr.crosstalk_frac*source_mat[src_idx,:]
-        source_mat = crosstalk_mat
+    # Crosstalk: a (delayed) fraction of each element's signal added to its neighbors. This is a simple model of
+    # crosstalk and may not capture all the complexities of real crosstalk.
+    source_mat = arr.apply_crosstalk(source_mat, dt=kgrid.dt, apod=apod)[:, :kgrid.Nt]
     karray = get_karray(arr,
                         translation=array_offset,
                         bli_tolerance=bli_tolerance,
                         upsampling_rate=upsampling_rate)
     source = get_source(kgrid, karray, source_mat)
+    if arr.edge_blur > 0:
+        source = blur_source(source, arr, [d * 1e3 for d in (kgrid.dx, kgrid.dy, kgrid.dz)])
     logging.info("Running simulation")
     simulation_options = SimulationOptions(
                             pml_auto=True,

@@ -795,3 +795,56 @@ def test_transducer_array_pretty_repr_methods():
     html_repr = arr._repr_html_()
     assert "<details" in html_repr
     assert "Module 0:" in html_repr
+
+
+def _row_of_three(**kwargs):
+    return Transducer.gen_matrix_array(nx=3, ny=1, pitch=5, kerf=0.3, units="mm", crosstalk_dist=5.05e-3, **kwargs)
+
+
+def test_calc_output_starts_at_the_exact_delay():
+    """A delay that falls between samples keeps its phase instead of being rounded down to the time step."""
+    arr = _row_of_three()
+    f, dt = 400e3, 1 / 400e3 / 7.5
+    delays = np.array([0.0, 2.3, 3.0]) * dt
+    out = arr.calc_output(cycles=30, frequency=f, dt=dt, delays=delays)
+    t = np.arange(out.shape[1]) * dt
+    for signal, delay, first in zip(out, delays, (0, 3, 3)):
+        on = (t >= delay - 1e-12) & (np.arange(len(t)) < first + int(round(30 / (f * dt))))
+        np.testing.assert_allclose(signal, np.where(on, np.sin(2 * np.pi * f * (t - delay)), 0.0), atol=1e-6)
+
+
+def test_plain_crosstalk_is_unchanged():
+    """With only crosstalk_frac and crosstalk_dist set, crosstalk is the in-step sum over all neighbors, driven or not."""
+    arr = _row_of_three(crosstalk_frac=0.12)
+    signals = np.random.default_rng(0).standard_normal((3, 50))
+    expected = signals.copy()
+    expected[0] += 0.12 * signals[1]
+    expected[1] += 0.12 * (signals[0] + signals[2])
+    expected[2] += 0.12 * signals[1]
+    np.testing.assert_allclose(arr.apply_crosstalk(signals, dt=1e-7, apod=np.array([1, 0, 1])), expected)
+    assert _row_of_three().apply_crosstalk(signals, dt=1e-7) is signals
+
+
+def test_delayed_crosstalk_takes_output_from_driven_neighbors_only():
+    f, dt, frac, lag = 400e3, 2e-8, 0.137, np.radians(140.8)
+    arr = _row_of_three(crosstalk_frac=frac, crosstalk_delay=lag / (2 * np.pi * f), crosstalk_driven_only=True)
+
+    def amplitudes(apod):
+        out = arr.apply_crosstalk(arr.calc_output(cycles=20, frequency=f, dt=dt, apod=apod), dt=dt, apod=apod)
+        n = np.arange(int(5 / (f * dt)), int(15 / (f * dt)))      # steady part
+        return np.abs(2 * (out[:, n] * np.exp(-2j * np.pi * f * n * dt)).mean(axis=1))
+
+    b = frac * np.exp(-1j * lag)
+    np.testing.assert_allclose(amplitudes(np.array([1, 1, 1])), np.abs([1 + b, 1 + 2 * b, 1 + b]), atol=2e-3)
+    np.testing.assert_allclose(amplitudes(np.array([1, 0, 1])), [1, 0, 1], atol=2e-3)
+
+
+def test_new_crosstalk_and_edge_settings_survive_serialization():
+    arr = _row_of_three(crosstalk_frac=0.137, crosstalk_delay=9.8e-7, crosstalk_driven_only=True, edge_blur=1.7e-3)
+    back = Transducer.from_json(arr.to_json())
+    assert (back.crosstalk_delay, back.crosstalk_driven_only, back.edge_blur) == (9.8e-7, True, 1.7e-3)
+    old = {k: v for k, v in arr.to_dict().items() if k not in ("crosstalk_delay", "crosstalk_driven_only", "edge_blur")}
+    defaults = Transducer.from_dict(old)
+    assert (defaults.crosstalk_delay, defaults.crosstalk_driven_only, defaults.edge_blur) == (0.0, False, 0.0)
+    with pytest.raises(ValueError, match="crosstalk_delay"):
+        _row_of_three(crosstalk_delay=-1e-7)
