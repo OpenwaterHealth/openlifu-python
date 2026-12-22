@@ -19,8 +19,11 @@ def sensitivity_at_frequency(sensitivity: float | List[tuple[float, float]], fre
     return float(sensitivity)
 
 
-def generate_drive_signal(cycles: float, frequency: float, dt: float, amplitude: float = 1.0) -> np.ndarray:
-    """Generate a drive signal with duration constrained by cycles/frequency."""
+def generate_drive_signal(cycles: float, frequency: float, dt: float, amplitude: float = 1.0, t_offset: float = 0.0) -> np.ndarray:
+    """Generate a drive signal with duration constrained by cycles/frequency.
+
+    `t_offset` (s) is the time of the first sample after the start of the drive, for starts that fall between samples.
+    """
     if dt <= 0:
         raise ValueError("dt must be positive.")
     if frequency <= 0:
@@ -28,7 +31,7 @@ def generate_drive_signal(cycles: float, frequency: float, dt: float, amplitude:
     if cycles <= 0:
         raise ValueError("cycles must be positive.")
     n_samples = max(1, int(np.round(cycles / (frequency * dt))))
-    t = np.arange(n_samples, dtype=np.float64) * dt
+    t = np.arange(n_samples, dtype=np.float64) * dt + t_offset
     return amplitude * np.sin(2 * np.pi * frequency * t)
 
 
