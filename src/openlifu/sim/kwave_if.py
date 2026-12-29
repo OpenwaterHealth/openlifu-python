@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import List
@@ -10,6 +12,33 @@ import xarray as xa
 
 from openlifu.util.units import getunitconversion
 from openlifu.xdc import Transducer
+
+
+class _KwaveLoggingFilter(logging.Filter):
+    """Normalize malformed k-wave-python 0.4.0 log records before formatting."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.args and "kwave" in Path(record.pathname).parts:
+            try:
+                str(record.msg) % record.args
+            except TypeError:
+                args = record.args if isinstance(record.args, tuple) else (record.args,)
+                parts = [str(record.msg).rstrip(), *(str(arg) for arg in args)]
+                record.msg = " ".join(part for part in parts if part)
+                record.args = ()
+        return True
+
+
+@contextmanager
+def _sanitize_kwave_logging() -> Iterator[None]:
+    """Work around k-wave-python 0.4.0 logging.log calls with unformatted extra args."""
+    root_logger = logging.getLogger()
+    log_filter = _KwaveLoggingFilter()
+    root_logger.addFilter(log_filter)
+    try:
+        yield
+    finally:
+        root_logger.removeFilter(log_filter)
 
 
 def get_kgrid(coords: xa.Coordinates, t_end = 0, dt = 0, sound_speed_ref=1500, cfl=0.5):
@@ -192,7 +221,8 @@ def run_simulation(arr: Transducer,
     execution_options = SimulationExecutionOptions(is_gpu_simulation=gpu)
     inputs = {'kgrid':kgrid, 'source':source, 'sensor':sensor, 'medium':medium,
               'simulation_options':simulation_options, 'execution_options':execution_options}
-    output = kspaceFirstOrder3D(**deepcopy(inputs))
+    with _sanitize_kwave_logging():
+        output = kspaceFirstOrder3D(**deepcopy(inputs))
     logging.info('Simulation Complete')
     sz = list(params.coords.sizes.values())
     ds_dict = {}
